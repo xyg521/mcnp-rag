@@ -1,0 +1,54 @@
+[project]
+name = "mcnp5_rag_agent"
+version = "0.1.0"
+description = "RAG agent for MCNP5 input file generation"
+authors = [{name = "Your Name", email = "your.email@example.com"}]
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Physics",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+
+dependencies = [
+    "llama-index>=0.10.0",
+    "llama-index-embeddings-huggingface>=0.2.0",
+    "llama-index-llms-openai>=0.2.0",
+    "llama-index-vector-stores-chroma>=0.2.0",
+    "langchain>=0.1.0",
+    "chromadb>=0.4.0",
+    "llama-parse>=0.4.0",
+    "openai>=1.0.0",
+    "sentence-transformers>=2.2.0",
+    "python-dotenv>=1.0.0",
+    "pypdf>=3.0.0",
+    "python-docx>=0.8.0",
+    "python-pptx>=0.6.0",
+    "rank-bm25>=0.2.0",
+    "numpy>=1.21.0",
+    "tqdm>=4.65.0",
+    "loguru>=0.7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0.0",
+    "pytest-cov>=4.0.0",
+    "black>=23.0.0",
+    "isort>=5.12.0",
+    "mypy>=1.0.0",
+]
+
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.uv]
+# UV specific configurations

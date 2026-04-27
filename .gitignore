@@ -1,0 +1,119 @@
+# ============================
+# Python
+# ============================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+*.egg
+.installed.cfg
+MANIFEST
+
+# ============================
+# Virtual environment (cross-platform)
+# ============================
+.venv/
+Lib/
+Scripts/
+include/
+share/
+pyvenv.cfg
+lib/
+lib64/
+bin/
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+pip-log.txt
+pip-delete-this-directory.txt
+
+# ============================
+# Distribution / packaging
+# ============================
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+parts/
+sdist/
+var/
+wheels/
+pip-wheel-metadata/
+share/python-wheels/
+
+# ============================
+# Testing
+# ============================
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.pytest_cache/
+
+# ============================
+# Environment & secrets
+# ============================
+.env
+.env.local
+.local
+
+# ============================
+# IDE
+# ============================
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.project
+.pydevproject
+
+# ============================
+# OS
+# ============================
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# ============================
+# Logs
+# ============================
+logs/
+*.log
+
+# ============================
+# Project: regeneratable cache / data
+# ============================
+knowledge_base/vector_db/
+knowledge_base/parsed/
+knowledge_base/error_db/error_records.json
+
+# ============================
+# Project: outdated planning / drafts
+# ============================
+rag_plan/
+.zread/
+
+# ============================
+# Project: lock / marker files
+# ============================
+.lock
+CACHEDIR.TAG
+
+# ============================
+# Claude Code
+# ============================
+.claude/
