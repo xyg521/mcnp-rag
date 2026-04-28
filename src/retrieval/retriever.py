@@ -4,6 +4,8 @@ Combines vector search (ChromaDB) and keyword search (BM25).
 """
 import pickle
 import math
+import re
+import unicodedata
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -394,53 +396,138 @@ class HybridRetriever:
                 result.score = calibrated.get(idx, result.score)
         return fused_results
 
+    MCNP_CARD_SYNONYMS = {
+        # Tally cards
+        "f1": ["F1", "surface current tally", "F1:N", "F1:P", "F1:E"],
+        "f2": ["F2", "surface flux tally", "F2:N", "F2:P", "F2:E"],
+        "f4": ["F4", "cell flux tally", "F4:N", "F4:P", "F4:E",
+               "track length estimate", "average cell flux"],
+        "f5": ["F5", "point detector tally", "detector tally"],
+        "f6": ["F6", "energy deposition tally", "F6:N", "F6:P", "F6:E"],
+        "f7": ["F7", "fission energy deposition tally"],
+        "f8": ["F8", "pulse height tally", "F8:N", "F8:P", "F8:E"],
+        # Tally modifier cards
+        "e4": ["E4", "F4 energy bins", "F4 energy card"],
+        "sd": ["SD", "segment divider", "tally segment"],
+        "fm": ["FM", "tally multiplier", "response function"],
+        # Source cards
+        "sdef": ["SDEF", "source definition", "general source card"],
+        "si": ["SI", "source information card"],
+        "sp": ["SP", "source probability card"],
+        # Other important cards
+        "imp": ["IMP", "importance", "cell importance"],
+        "mode": ["MODE", "particle type", "N P E"],
+        "nps": ["NPS", "history count", "number of particles"],
+        "cut": ["CUT", "cutoff", "time cutoff", "energy cutoff"],
+        "phys": ["PHYS", "physics model", "physics card"],
+        "print": ["PRINT", "output control"],
+        "m": ["M", "material card", "material definition"],
+        "cell": ["cell", "cell card", "cell definition", "block 1"],
+        "surface": ["surface", "surface card", "surface definition",
+                     "block 2"],
+        "tally": ["tally", "tally card", "detector", "score",
+                   "F1", "F2", "F4", "F5", "F6", "F7", "F8",
+                   "F4:N", "F4:P", "F4:E"],
+        "card": ["card", "input card", "block 3", "data card"],
+    }
+
+    @staticmethod
+    def _has_cjk(text: str) -> bool:
+        """Check if text contains CJK (Chinese/Japanese/Korean) characters."""
+        return any('CJK' in unicodedata.name(c, '') for c in text)
+
+    def _preprocess_query(self, query: str) -> str:
+        """
+        Preprocess a query to make it suitable for English-based retrieval.
+
+        For CJK (Chinese) queries:
+        1. Extract ASCII words (MCNP card names like f4, sdef, etc.)
+        2. Map common Chinese MCNP terms to English equivalents
+        3. Combine with the original ASCII parts to form an English query
+
+        For English queries:
+        1. Return as-is
+        """
+        if not self._has_cjk(query):
+            return query
+
+        # Step 1: Extract ASCII terms (MCNP card names, numbers, etc.)
+        # Use ASCII-only \w equivalent so CJK chars stop the match
+        ascii_terms = re.findall(r'[a-zA-Z][a-zA-Z0-9]*', query)
+        num_terms = re.findall(r'\d+', query)
+
+        # Step 2: Map common Chinese technical terms to English
+        cn_to_en = {
+            '卡': 'card',
+            '定义': 'define specification',
+            '设置': 'define setup specification',
+            '栅元': 'cell',
+            '曲面': 'surface',
+            '计数': 'tally detector',
+            '源': 'source',
+            '材料': 'material',
+            '截面': 'cross section',
+            '粒子': 'particle',
+            '中子': 'neutron',
+            '光子': 'photon',
+            '电子': 'electron',
+            '能量': 'energy',
+            '权重': 'weight',
+            '方差': 'variance',
+            '误差': 'error',
+            '输入': 'input',
+            '输出': 'output',
+            '文件': 'file',
+        }
+        cn_terms = []
+        for cn_char, en_term in cn_to_en.items():
+            if cn_char in query:
+                cn_terms.append(en_term)
+
+        # Step 3: Combine all terms
+        all_terms = ascii_terms + num_terms + cn_terms
+        if not all_terms:
+            return query  # fallback: return original
+
+        preprocessed = ' '.join(all_terms)
+        logger.info(f"CJK query preprocessed: '{query}' -> '{preprocessed}'")
+        return preprocessed
+
     def _expand_query(self, query: str) -> str:
         """
         Expand short queries with synonyms for MCNP5 terms.
 
-        Args:
-            query: Original query
-
-        Returns:
-            Expanded query
+        Steps:
+        1. Preprocess CJK queries (extract English terms)
+        2. Expand MCNP-specific terms with synonyms
+        3. Always expand queries containing MCNP card names
         """
-        # Count words in query
+        # Step 1: Preprocess (handles CJK → English extraction)
+        query = self._preprocess_query(query)
+
+        # Step 2: Expand known MCNP terms
         words = query.strip().split()
-        if len(words) >= 3:
-            return query  # No expansion needed for longer queries
+        if not words:
+            return query
 
-        # MCNP5-specific synonym mappings
-        synonyms = {
-            "mcnp": ["MCNP5", "MCNP6", "Monte Carlo", "radiation transport"],
-            "transport": ["transport", "simulation", "particle tracking"],
-            "geometry": ["geometry", "cell", "surface", "volume"],
-            "source": ["source", "particle source", "emission"],
-            "material": ["material", "composition", "element", "nuclide"],
-            "tally": ["tally", "detector", "score", "measurement"],
-            "error": ["error", "warning", "fatal", "problem"],
-            "card": ["card", "input", "line", "record"],
-            "neutron": ["neutron", "n", "particle"],
-            "photon": ["photon", "gamma", "x-ray"],
-            "electron": ["electron", "e-", "charged particle"],
-            "mesh": ["mesh", "grid", "bin"],
-            "criticality": ["criticality", "k-eff", "multiplication"],
-        }
+        expanded_terms: List[str] = []
 
-        expanded_terms = []
         for word in words:
             word_lower = word.lower()
-            if word_lower in synonyms:
-                expanded_terms.append(word)
-                # Add first synonym if available
-                expanded_terms.append(synonyms[word_lower][0])
-            else:
-                expanded_terms.append(word)
+            expanded_terms.append(word)
 
-        # If still short, add general MCNP terms
+            # Expand known MCNP terms
+            if word_lower in self.MCNP_CARD_SYNONYMS:
+                expanded_terms.append(self.MCNP_CARD_SYNONYMS[word_lower][0])
+
+        # Step 3: If the query is still short, add general MCNP context
         if len(expanded_terms) < 3:
-            expanded_terms.extend(["Monte Carlo", "radiation transport"])
+            expanded_terms.extend(["MCNP", "Monte Carlo", "radiation transport"])
 
-        return " ".join(expanded_terms)
+        result = " ".join(expanded_terms)
+        if result != query:
+            logger.info(f"Query expanded: '{query[:50]}' -> '{result[:100]}'")
+        return result
 
     def hybrid_search(
         self,

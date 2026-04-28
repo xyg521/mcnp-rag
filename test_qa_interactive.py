@@ -6,7 +6,11 @@ MCNP5 RAG Agent - Interactive Q&A Test
 
 import sys
 import os
+import io
 from pathlib import Path
+
+# Fix Windows console encoding for Unicode characters
+sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
 
 # Add project root to path1
 project_root = Path(__file__).parent
@@ -37,8 +41,8 @@ try:
 
     print(f"\n[INFO] Vector database loaded: {settings.chroma_persist_directory}")
     print(f"[信息] 向量数据库已加载: {settings.chroma_persist_directory}")
-    print(f"[INFO] Documents indexed: 381 chunks")
-    print(f"[信息] 已索引文档: 381个块")
+    print(f"[INFO] Documents indexed: 618 chunks")
+    print(f"[信息] 已索引文档: 618个块")
 
 except Exception as e:
     print(f"[FAIL] Initialization failed: {e}")

@@ -5,7 +5,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple
 
 import tiktoken
 from loguru import logger
@@ -625,8 +625,279 @@ class DocumentChunker:
             return f"{prefix}_{text_hash}"
         return text_hash
 
+    # ── Markdown-aware chunking ────────────────────────────────────────────
+
+    def _parse_md_sections(self, md_text: str) -> List[Dict]:
+        """
+        Parse markdown text into heading-delimited sections.
+
+        Returns list of dicts with keys: level, heading, content, heading_line
+        """
+        sections: List[Dict] = []
+        current: Optional[Dict] = None
+        current_lines: List[str] = []
+
+        for line in md_text.split('\n'):
+            hm = re.match(r'^(#{2,4})\s+(.+)$', line)
+            if hm:
+                if current:
+                    current['content'] = '\n'.join(current_lines).strip()
+                    sections.append(current)
+                current = {
+                    'level': len(hm.group(1)),
+                    'heading': hm.group(2).strip(),
+                    'content': '',
+                }
+                current_lines = []
+            elif current is not None:
+                current_lines.append(line)
+
+        if current:
+            current['content'] = '\n'.join(current_lines).strip()
+            sections.append(current)
+
+        return sections
+
+    def _split_md_paragraphs(self, content: str) -> List[str]:
+        """
+        Split markdown content into child-friendly segments.
+
+        - Code blocks (``` fences) → kept as single unit
+        - Consecutive table lines (| ... |) → kept as single unit
+        - Regular paragraphs → split by blank-line boundaries
+        """
+        if not content.strip():
+            return []
+
+        parts: List[str] = []
+        lines = content.split('\n')
+        i = 0
+
+        while i < len(lines):
+            line = lines[i]
+
+            # Code block
+            if line.strip().startswith('```'):
+                block = [line]
+                i += 1
+                while i < len(lines) and '```' not in lines[i]:
+                    block.append(lines[i])
+                    i += 1
+                if i < len(lines):
+                    block.append(lines[i])
+                    i += 1
+                parts.append('\n'.join(block))
+                continue
+
+            # Table row (starts and ends with |)
+            if line.strip().startswith('|') and line.strip().endswith('|'):
+                table_lines = [line]
+                i += 1
+                while (i < len(lines) and lines[i].strip().startswith('|')
+                       and lines[i].strip().endswith('|')):
+                    table_lines.append(lines[i])
+                    i += 1
+                parts.append('\n'.join(table_lines))
+                continue
+
+            # Blank → skip
+            if not line.strip():
+                i += 1
+                continue
+
+            # Regular paragraph — gather until blank line or code fence
+            para = [line]
+            i += 1
+            while (i < len(lines)
+                   and lines[i].strip()
+                   and not lines[i].strip().startswith('```')
+                   and not (lines[i].strip().startswith('|')
+                            and lines[i].strip().endswith('|'))):
+                para.append(lines[i])
+                i += 1
+            parts.append('\n'.join(para))
+
+        return parts
+
+    def chunk_markdown_file(
+        self,
+        md_path: Path,
+        filename: str = "",
+        mcnp_version: Optional[str] = None,
+        topic: Optional[str] = None,
+    ) -> List[DocumentChunk]:
+        """
+        Chunk a single markdown file using heading structure.
+
+        - ``##`` chapter heading → metadata (not a chunk itself)
+        - ``###`` section heading → **parent** chunk
+        - Within a ``###`` section, paragraphs / code blocks → **child** chunks
+        - If no ``###`` exists, ``##`` becomes the parent chunk level
+
+        Code fences (```````) and markdown tables are never split.
+        """
+        text = md_path.read_text(encoding='utf-8')
+
+        # Extract chapter title from first ## heading
+        chapter_title = ""
+        for line in text.split('\n'):
+            m = re.match(r'^#{2,4}\s+(.+)$', line)
+            if m:
+                chapter_title = m.group(1).strip()
+                break
+
+        base_metadata = {
+            "source_type": "manual",
+            "filename": filename or md_path.name,
+            "mcnp_version": mcnp_version or "5",
+            "topic": topic or "general",
+            "chapter": chapter_title,
+            "format": "markdown",
+        }
+
+        sections = self._parse_md_sections(text)
+        if not sections:
+            return []
+
+        # Determine parent level: use ### if present, else ##
+        parent_level = 3 if any(s['level'] == 3 for s in sections) else 2
+
+        chunks: List[DocumentChunk] = []
+
+        # Derive a file-unique key for chunk ID generation
+        file_key = Path(md_path).stem.replace(' ', '_')
+
+        for sec in sections:
+            # Skip chapter-level (too broad to be a useful chunk)
+            if sec['level'] < parent_level:
+                continue
+
+            if sec['level'] == parent_level:
+                # → parent chunk
+                parent_text = (
+                    f"{'#' * parent_level} {sec['heading']}\n\n{sec['content']}"
+                )
+                parent_id = self._generate_chunk_id(
+                    parent_text, f"{file_key}_p"
+                )
+
+                parent_meta = base_metadata.copy()
+                parent_meta.update({
+                    "chunk_level": "parent",
+                    "chunk_type": "parent",
+                    "chunk_id": parent_id,
+                    "section_heading": sec['heading'],
+                })
+
+                parent_chunk = DocumentChunk(
+                    text=parent_text,
+                    metadata=parent_meta,
+                    chunk_id=parent_id,
+                    chunk_type="parent",
+                )
+                chunks.append(parent_chunk)
+
+                # Split content into child chunks
+                child_texts = self._split_md_paragraphs(sec['content'])
+
+                # ── Merge tiny child chunks ─────────────────────────────────
+                # Children under 200 chars are too short for reliable
+                # semantic retrieval (embedding signal too weak).  Merge
+                # them with adjacent children so that every child chunk
+                # has enough context for the embedding model.
+                MIN_CHILD_CHARS = 200
+                merged_children: List[str] = []
+                for ct in child_texts:
+                    if not ct.strip():
+                        continue
+                    if not merged_children:
+                        merged_children.append(ct)
+                    elif (len(merged_children[-1]) < MIN_CHILD_CHARS
+                          or len(ct) < MIN_CHILD_CHARS):
+                        merged_children[-1] += '\n\n' + ct
+                    else:
+                        merged_children.append(ct)
+                child_texts = merged_children
+
+                for ci, ct in enumerate(child_texts):
+                    if not ct.strip():
+                        continue
+                    child_id = self._generate_chunk_id(
+                        ct, f"{file_key}_c"
+                    )
+                    child_meta = base_metadata.copy()
+                    child_meta.update({
+                        "chunk_level": "child",
+                        "chunk_type": "child",
+                        "chunk_id": child_id,
+                        "parent_id": parent_id,
+                        "section_heading": sec['heading'],
+                        "paragraph_index": ci,
+                    })
+                    chunks.append(DocumentChunk(
+                        text=ct,
+                        metadata=child_meta,
+                        chunk_id=child_id,
+                        parent_id=parent_id,
+                        chunk_type="child",
+                    ))
+
+        # Log stats
+        parent_chunks = [c for c in chunks if c.chunk_type == "parent"]
+        child_chunks = [c for c in chunks if c.chunk_type == "child"]
+        logger.info(
+            f"Markdown file {md_path.name}: "
+            f"{len(parent_chunks)} parent, {len(child_chunks)} child chunks"
+        )
+        return chunks
+
+    def chunk_markdown_files(
+        self,
+        md_dir: Path,
+        mcnp_version: Optional[str] = None,
+        topic: Optional[str] = None,
+        filename_filter: Optional[str] = None,
+    ) -> List[DocumentChunk]:
+        """
+        Chunk all markdown files in a directory.
+
+        Args:
+            md_dir: Directory containing ``.md`` files
+            mcnp_version: MCNP version string
+            topic: Document topic
+            filename_filter: Optional glob filter (e.g. ``"ch02_*.md"``)
+
+        Returns:
+            List of all chunks across all markdown files
+        """
+        pattern = filename_filter or "*.md"
+        files = sorted(Path(md_dir).glob(pattern))
+        if not files:
+            logger.warning(f"No markdown files found in {md_dir}/{pattern}")
+            return []
+
+        all_chunks: List[DocumentChunk] = []
+        for md_path in files:
+            chunks = self.chunk_markdown_file(
+                md_path=md_path,
+                filename=md_path.name,
+                mcnp_version=mcnp_version,
+                topic=topic,
+            )
+            all_chunks.extend(chunks)
+
+        # Grand total
+        parents = sum(1 for c in all_chunks if c.chunk_type == "parent")
+        children = sum(1 for c in all_chunks if c.chunk_type == "child")
+        logger.info(
+            f"Total from {len(files)} markdown files: "
+            f"{parents} parent, {children} child chunks"
+        )
+        return all_chunks
+
+    # ── End of class ───────────────────────────────────────────────────────
+
     def validate_chunks(self, chunks: List[DocumentChunk]) -> bool:
-        """Validate that chunks meet size requirements."""
         for chunk in chunks:
             tokens = self.count_tokens(chunk.text)
             if chunk.chunk_type == "parent":
@@ -664,6 +935,60 @@ def chunk_document(
     """
     chunker = DocumentChunker()
     return chunker.chunk_document(text, metadata, source_type, **kwargs)
+
+
+def chunk_markdown_file(
+    md_path: Path,
+    filename: str = "",
+    mcnp_version: Optional[str] = None,
+    topic: Optional[str] = None,
+) -> List[DocumentChunk]:
+    """
+    Convenience function to chunk a single markdown file by heading structure.
+
+    Args:
+        md_path: Path to the markdown (.md) file
+        filename: Override filename in metadata
+        mcnp_version: MCNP version string
+        topic: Document topic
+
+    Returns:
+        List of parent/child document chunks
+    """
+    chunker = DocumentChunker()
+    return chunker.chunk_markdown_file(
+        md_path=md_path,
+        filename=filename,
+        mcnp_version=mcnp_version,
+        topic=topic,
+    )
+
+
+def chunk_markdown_files(
+    md_dir: Path,
+    mcnp_version: Optional[str] = None,
+    topic: Optional[str] = None,
+    filename_filter: Optional[str] = None,
+) -> List[DocumentChunk]:
+    """
+    Convenience function to chunk all markdown files in a directory.
+
+    Args:
+        md_dir: Directory containing ``.md`` files
+        mcnp_version: MCNP version string
+        topic: Document topic
+        filename_filter: Optional glob filter
+
+    Returns:
+        List of all chunks across all files
+    """
+    chunker = DocumentChunker()
+    return chunker.chunk_markdown_files(
+        md_dir=md_dir,
+        mcnp_version=mcnp_version,
+        topic=topic,
+        filename_filter=filename_filter,
+    )
 
 
 if __name__ == "__main__":
